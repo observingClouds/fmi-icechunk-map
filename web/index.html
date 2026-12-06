@@ -42,11 +42,20 @@ svg text{font:12px Inter;fill:var(--mute);paint-order:stroke;stroke:var(--panel)
 .stats{margin-top:16px;border-top:1px solid var(--line);padding-top:10px;font-size:13px;color:var(--mute);display:grid;grid-template-columns:auto auto;gap:2px 12px}
 .stats b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums;text-align:right}
 .err{color:#d73027}
-@media(max-width:600px){body{overflow:auto}#map{position:relative;height:55svh}.panel{position:static;width:auto;max-height:none;border-radius:0;border-inline:0;box-shadow:none;padding:16px max(16px,env(safe-area-inset-left,0px))}h1{font-size:26px}.date{font-size:32px}}
+/* loader: a pill over the map naming what is being fetched, centred in the map area beside the panel */
+.loader{position:absolute;top:16px;left:calc(50% + 198px);transform:translate(-50%,-8px);display:flex;align-items:center;gap:8px;padding:7px 14px 7px 10px;background:var(--panel);border:1px solid var(--line);border-radius:999px;box-shadow:0 2px 10px rgba(0,0,0,.12);font-size:14px;font-weight:500;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;white-space:nowrap}
+.loader.on{opacity:1;transform:translate(-50%,0)}
+.spin{width:16px;height:16px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--sky);animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.fig.wait{border-radius:6px;background:linear-gradient(90deg,var(--line) 0%,transparent 40%,var(--line) 80%) 0 0/200% 100%;opacity:.6;animation:shimmer 1.4s linear infinite}
+@keyframes shimmer{to{background-position:-200% 0}}
+@media(prefers-reduced-motion:reduce){.spin,.fig.wait{animation-duration:3s}}
+@media(max-width:600px){body{overflow:auto}#map{position:relative;height:55svh}.panel{position:static;width:auto;max-height:none;border-radius:0;border-inline:0;box-shadow:none;padding:16px max(16px,env(safe-area-inset-left,0px))}h1{font-size:26px}.date{font-size:32px}.loader{left:50%;top:12px}}
 </style>
 </head>
 <body>
 <div id="map"></div>
+<div class="loader" id="loader" role="status" aria-live="polite"><span class="spin"></span><span id="loadtext"></span></div>
 <div class="panel">
   <h1 id="title">Finland daily weather</h1>
   <p class="sub" id="sub">FMI 1 km grids, read from FMI's own NetCDF files on S3 through virtual Icechunk stores.</p>
@@ -138,6 +147,18 @@ const openVar = id => opened[id] ??= (async () => {
   return { store, days, ts, last: Math.max(0, Math.min(days.length - 1, last)) };
 })().catch(e => { delete opened[id]; throw e; });
 
+// Loader: each fetch registers under a key; the pill shows the most recent label while any is pending.
+const pending = new Map();
+let loaderTimer;
+function busy(key, label) {
+  if (label) pending.set(key, label); else pending.delete(key);
+  clearTimeout(loaderTimer);
+  if (pending.size) {
+    $('loadtext').textContent = [...pending.values()].pop();
+    loaderTimer = setTimeout(() => $('loader').classList.add('on'), 150);   // no flash for cached, instant loads
+  } else $('loader').classList.remove('on');
+}
+
 let V, D, layer = null, t = 0, clim, series = null, pt = null, timer;
 const show = x => x * (VARS[V].k ?? 1);                  // stored -> display units
 const fmtv = x => `${x.toFixed(Math.abs(x) >= 100 ? 0 : 1)} ${VARS[V].unit}`;
@@ -151,8 +172,10 @@ async function setVar(id, wantDate) {
   const v = VARS[id]; if (!v) return;
   $('var').value = id; $('var').disabled = true;
   let d;
-  try { d = await openVar(id); }
+  busy('store', `Opening ${v.label.toLowerCase()}…`);
+  try { d = await openVar(id); busy('store'); }
   catch (err) {
+    busy('store');
     console.error(err); $('var').disabled = false; $('var').value = V ?? id;
     if (!V) $('date').innerHTML = '<span class="err">Could not open the store</span>';
     $('ptitle').textContent = `${v.label} is not available`;
@@ -171,11 +194,14 @@ async function setVar(id, wantDate) {
   const next = new ZarrLayer({
     id: `fmi-${id}`, store: D.store, variable: id, colormap: makeRamp(RAMPS[v.ramp]), clim: clim.map(c => c / k), opacity: 0.85,
     selector: { time: { selected: t, type: 'index' } },
-    onLoadingStateChange: s => { if (s.error) console.error(s.error); document.body.dataset.loading = s.loading ? '1' : '0'; },
+    onLoadingStateChange: s => {
+      if (s.error) console.error(s.error);
+      if (layer === next) busy('map', s.loading ? 'Loading map data…' : null);
+    },
   });
   await mapReady;
   if (layer) map.removeLayer(layer.id);
-  layer = next;
+  layer = next; busy('map', 'Loading map data…');
   map.addLayer(layer, map.getStyle().layers.find(l => l.type === 'symbol')?.id);
   setDay(t, true);
   if (pt) loadSeries(); else $('ptitle').textContent = 'Click the map for a time series';
@@ -213,10 +239,15 @@ async function loadSeries() {
   $('ptitle').textContent = `${pt[1].toFixed(2)}° N, ${pt[0].toFixed(2)}° E`;
   if (ix < 0 || iy < 0 || ix >= nx || iy >= ny) { series = null; $('point').innerHTML = '<p class="hint">Outside the grid. Click inside Finland.</p>'; return; }
   const id = Symbol(); loadSeries.id = id; series = null;
-  $('point').innerHTML = `<div class="val" id="pv">…</div><p class="hint" id="sl">Reading ${D.days.length.toLocaleString('en')} days at ${km} km…</p><div class="fig" id="fig"></div>`;
+  $('point').innerHTML = `<div class="val" id="pv">…</div><p class="hint" id="sl">Reading ${D.days.length.toLocaleString('en')} days at ${km} km…</p><div class="fig wait" id="fig"></div>`;
   pointValue();
-  const raw = (await zarr.get(arr, [null, iy, ix])).data;
+  busy('series', 'Loading time series…');
+  let raw;
+  try { raw = (await zarr.get(arr, [null, iy, ix])).data; }
+  catch (err) { if (loadSeries.id === id) { $('sl').textContent = `Could not read the series: ${err}`; $('fig').classList.remove('wait'); } return; }
+  finally { if (loadSeries.id === id) busy('series'); }
   if (loadSeries.id !== id) return;
+  $('fig').classList.remove('wait');
   series = Array.from(raw, v => v === fv ? NaN : show(v * sf + ao));
   let n = 0, sum = 0, lo = Infinity, hi = -Infinity;
   for (const v of series) if (Number.isFinite(v)) { n++; sum += v; if (v < lo) lo = v; if (v > hi) hi = v; }
