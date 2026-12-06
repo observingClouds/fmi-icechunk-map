@@ -1,0 +1,12 @@
+# versions this was tested with
+virtualizarr==2.8.0
+icechunk==2.4.1
+zarr==3.4.2
+xarray==2026.12.0
+obstore==0.12.1
+obspec-utils==0.9.0
+topozarr==0.4.1
+xproj==0.2.1
+h5py==3.16.0
+numpy==2.5.3
+requests==2.34.2

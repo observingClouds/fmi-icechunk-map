@@ -1,0 +1,91 @@
+name: Update FMI store and deploy Pages
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"   # FMI rewrites the current-year file around 22:30 UTC; most runs are no-ops
+  workflow_dispatch:
+    inputs:
+      force_years:
+        description: "Years to reprocess even if unchanged (space separated)"
+        required: false
+        default: ""
+      max_years:
+        description: "Process at most N years this run (0 = all)"
+        required: false
+        default: "0"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:            # one writer at a time; never cancel a run mid-commit
+  group: fmi-store
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    outputs:
+      changed: ${{ steps.update.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # Speeds up the mirror below (immutable files are skipped when already present).
+      # The published site stays the source of truth: mutable files are always re-fetched.
+      - uses: actions/cache/restore@v4
+        with:
+          path: site/fmi_tday.icechunk
+          key: fmi-store-${{ github.run_id }}
+          restore-keys: fmi-store-
+
+      - name: Find the published site
+        id: pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url=$(gh api "repos/${GITHUB_REPOSITORY}/pages" --jq .html_url 2>/dev/null || true)
+          echo "url=${url%/}" >> "$GITHUB_OUTPUT"
+
+      - name: Update store
+        id: update
+        run: |
+          args=(--repo site/fmi_tday.icechunk --var Tday --start-year 1961 --keep-days 3 --budget-mb 950)
+          [ -n "${{ steps.pages.outputs.url }}" ] && args+=(--mirror-from "${{ steps.pages.outputs.url }}/fmi_tday.icechunk")
+          [ -n "${{ inputs.force_years }}" ] && args+=(--force-years ${{ inputs.force_years }})
+          [ -n "${{ inputs.max_years }}" ] && args+=(--max-years "${{ inputs.max_years }}")
+          python update_store.py "${args[@]}"
+
+      - name: Assemble site
+        if: steps.update.outputs.changed == 'true'
+        run: cp web/index.html site/
+
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.update.outputs.changed == 'true'
+        with:
+          path: site
+
+      - uses: actions/cache/save@v4
+        if: steps.update.outputs.changed == 'true'
+        with:
+          path: site/fmi_tday.icechunk
+          key: fmi-store-${{ github.run_id }}
+
+  deploy:
+    needs: update
+    if: needs.update.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

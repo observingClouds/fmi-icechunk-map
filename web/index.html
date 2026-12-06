@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Finland Daily Temperature</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.1/dist/maplibre-gl.css" rel="stylesheet">
+<style>
+/* VOICE work: a forecaster's map desk
+   IDEA the FMI 1 km grid streamed straight from its NetCDF files, one day at a time
+   PICTURE the map of Finland itself, coloured by the day's mean temperature
+   COLOUR white panel, ink #10223a, sky #4fb3e8 accent, RdBu temperature ramp on the map
+   TYPE Outfit 600 display + Inter
+   LAYOUT laptop: full-bleed map, 380px panel floating top-left; phone: map on top, panel below */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0b1726);--ink:light-dark(#10223a,#e6eef7);--mute:light-dark(#5b6b80,#9fb0c4);--line:light-dark(#dfe6ee,#22344a);--sky:#4fb3e8;--hot:#ff7a1a;--panel:light-dark(rgba(255,255,255,.96),rgba(11,23,38,.94))}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.5 Inter,system-ui,sans-serif;overflow:hidden}
+#map{position:absolute;inset:0}
+.panel{position:absolute;top:16px;left:16px;width:380px;max-height:calc(100% - 32px);overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px 20px;box-shadow:0 2px 10px rgba(0,0,0,.12)}
+h1{font:600 30px/1.05 Outfit,sans-serif;letter-spacing:-.02em;margin:0 0 4px}
+.sub{color:var(--mute);margin:0 0 14px;font-size:14px}
+.date{font:600 40px/1 Outfit,sans-serif;letter-spacing:-.02em;font-variant-numeric:tabular-nums;white-space:nowrap}
+.row{display:flex;gap:8px;align-items:center}
+button{font:500 15px Inter,sans-serif;min-width:44px;height:40px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);cursor:pointer}
+button:hover{border-color:var(--sky)}button:focus-visible,input:focus-visible{outline:2px solid var(--sky);outline-offset:2px}
+input[type=range]{flex:1;accent-color:var(--sky);height:40px}
+.legend{margin:14px 0 4px;height:12px;border-radius:3px}
+.ticks{display:flex;justify-content:space-between;font-size:13px;color:var(--mute);font-variant-numeric:tabular-nums}
+.clim{display:flex;gap:10px;margin-top:8px;font-size:13px;color:var(--mute);align-items:center}
+#pick{font:16px Inter;height:40px;padding:0 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+.clim input{width:64px;font:16px Inter;padding:4px 6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+h2{font:600 17px/1.2 Outfit,sans-serif;margin:18px 0 6px}
+.val{font:600 26px/1.1 Outfit,sans-serif;font-variant-numeric:tabular-nums}
+.fig{position:relative;height:150px;margin-top:6px}.fig>svg{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
+svg text{font:12px Inter;fill:var(--mute);paint-order:stroke;stroke:var(--panel);stroke-width:3px}
+.hint{color:var(--mute);font-size:14px;margin:0}
+.stats{margin-top:16px;border-top:1px solid var(--line);padding-top:10px;font-size:13px;color:var(--mute);display:grid;grid-template-columns:auto auto;gap:2px 12px}
+.stats b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums;text-align:right}
+.err{color:#d73027}
+@media(max-width:600px){body{overflow:auto}#map{position:relative;height:55svh}.panel{position:static;width:auto;max-height:none;border-radius:0;border-inline:0;box-shadow:none;padding:16px max(16px,env(safe-area-inset-left,0px))}h1{font-size:26px}.date{font-size:32px}}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div class="panel">
+  <h1>Finland daily mean temperature</h1>
+  <p class="sub">FMI 1 km grid, read from FMI's own NetCDF files on S3 through a virtual Icechunk store.</p>
+  <div class="row" style="justify-content:space-between;flex-wrap:wrap"><div class="date" id="date">loading…</div><input type="date" id="pick" aria-label="Jump to date"></div>
+  <div class="row" style="margin-top:8px">
+    <button id="prev" aria-label="Previous day">‹</button>
+    <input type="range" id="day" min="0" max="0" value="0" aria-label="Day">
+    <button id="next" aria-label="Next day">›</button>
+  </div>
+  <div class="legend" id="legend"></div>
+  <div class="ticks" id="ticks"></div>
+  <div class="clim">Colour range <input id="cmin" type="number" value="-25" aria-label="Minimum °C"> to <input id="cmax" type="number" value="25" aria-label="Maximum °C"> °C</div>
+  <h2 id="ptitle">Click the map for a time series</h2>
+  <div id="point"><p class="hint">The value comes from the level being drawn. The full-record series comes from a coarse copy chunked along time, in a handful of requests.</p></div>
+  <div class="stats">
+    <span>FMI S3, virtual level 0 (1 km)</span><b id="s3">0 req · 0 MB</b>
+    <span>Icechunk store on this site: metadata, overviews, series</span><b id="loc">0 req · 0 MB</b>
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+<script type="module">
+// Count bytes by origin so the page shows what came from FMI's files vs the Icechunk store.
+const tally = { s3: [0, 0], loc: [0, 0] }, fmt = ([n, b]) => `${n} req · ${(b / 1e6).toFixed(1)} MB`;
+const realFetch = window.fetch.bind(window);
+window.fetch = async (input, init) => {
+  const res = await realFetch(input, init);
+  const url = typeof input === 'string' ? input : input.url;
+  const k = url.includes('fmi-gridded-obs-daily-1km') ? 's3' : url.startsWith(location.origin) ? 'loc' : null;
+  if (k) { tally[k][0]++; tally[k][1] += +(res.headers.get('content-length') || 0); document.getElementById(k).textContent = fmt(tally[k]); }
+  return res;
+};
+
+import { IcechunkStore } from 'https://cdn.jsdelivr.net/npm/icechunk-js@0.7.1/+esm';
+import * as zarr from 'https://cdn.jsdelivr.net/npm/zarrita@0.7.5/+esm';
+import { ZarrLayer } from 'https://cdn.jsdelivr.net/npm/@carbonplan/zarr-layer@0.12.1/+esm';
+import proj4 from 'https://cdn.jsdelivr.net/npm/proj4@2.23.0/+esm';
+
+const $ = id => document.getElementById(id);
+const STOPS = ['#313695', '#4575b4', '#74add1', '#abd9e9', '#e0f3f8', '#ffffbf', '#fee090', '#fdae61', '#f46d43', '#d73027', '#a50026'];
+const hex = c => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16));
+const ramp = Array.from({ length: 256 }, (_, i) => {
+  const t = i / 255 * (STOPS.length - 1), k = Math.min(Math.floor(t), STOPS.length - 2), f = t - k, a = hex(STOPS[k]), b = hex(STOPS[k + 1]);
+  return a.map((v, j) => Math.round(v + (b[j] - v) * f));
+});
+$('legend').style.background = `linear-gradient(90deg,${STOPS.join(',')})`;
+let clim = [-25, 25];
+const drawTicks = () => { $('ticks').innerHTML = [0, .2, .4, .6, .8, 1].map(f => `<span>${Math.round(clim[0] + f * (clim[1] - clim[0]))}°</span>`).join(''); };
+drawTicks();
+proj4.defs('EPSG:3067', '+proj=utm +zone=35 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs');
+
+try {
+  const repoUrl = new URL('fmi_tday.icechunk', location.href).href;
+  // validateChecksums: if FMI rewrote a file after our last update, its days show blank instead of wrong bytes
+  const store = await IcechunkStore.open(repoUrl, { branch: 'main', validateChecksums: true });
+  const root = store.getMetadata('/');
+  const days = Array.from((await zarr.get(await zarr.open(store.resolve('/0/time'), { kind: 'array' }))).data, d => new Date(d * 864e5));
+  const iso = d => d.toISOString().slice(0, 10);
+  const nice = d => d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+  let t = days.length - 1;
+  $('day').max = days.length - 1; $('day').value = t; $('date').textContent = nice(days[t]);
+  $('pick').min = iso(days[0]); $('pick').max = iso(days[t]); $('pick').value = iso(days[t]);
+  $('pick').onchange = e => { const i = Math.round((Date.parse(e.target.value) - days[0]) / 864e5); if (i >= 0) setDay(i); };
+
+  const map = new maplibregl.Map({ container: 'map', style: 'https://tiles.openfreemap.org/styles/positron', bounds: [[19, 59.6], [31.6, 70.1]], fitBoundsOptions: { padding: innerWidth > 600 ? { top: 30, bottom: 30, left: 420, right: 60 } : 12 }, attributionControl: { compact: true } });
+  map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
+  const layer = new ZarrLayer({
+    id: 'tday', store, variable: 'Tday', colormap: ramp, clim, opacity: 0.85,
+    selector: { time: { selected: t, type: 'index' } },
+    onLoadingStateChange: s => { if (s.error) console.error(s.error); document.body.dataset.loading = s.loading ? '1' : '0'; },
+  });
+  map.on('load', () => {
+    const firstLabel = map.getStyle().layers.find(l => l.type === 'symbol')?.id;
+    map.addLayer(layer, firstLabel);
+  });
+
+  let timer, series = null, pt = null;
+  const setDay = i => {
+    t = Math.max(0, Math.min(days.length - 1, i)); $('day').value = t; $('date').textContent = nice(days[t]); $('pick').value = iso(days[t]);
+    clearTimeout(timer); timer = setTimeout(() => { layer.setSelector({ time: { selected: t, type: 'index' } }); if (pt) pointValue(); }, 120);
+    drawSeries();
+  };
+  $('day').addEventListener('input', e => setDay(+e.target.value));
+  $('prev').onclick = () => setDay(t - 1); $('next').onclick = () => setDay(t + 1);
+  addEventListener('keydown', e => { if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return; if (e.key === 'ArrowLeft') setDay(t - 1); if (e.key === 'ArrowRight') setDay(t + 1); });
+  const onClim = () => { const a = +$('cmin').value, b = +$('cmax').value; if (a < b) { clim = [a, b]; layer.setClim(clim); drawTicks(); drawSeries(); } };
+  $('cmin').onchange = onClim; $('cmax').onchange = onClim;
+
+  // Series at one point from the time-chunked copy of the finest overview: ~6 chunk reads for the whole record.
+  const arr2 = await zarr.open(store.resolve('/ts/Tday'), { kind: 'array' });
+  const { scale_factor: sf = 1, add_offset: ao = 0, _FillValue: fv = -32768 } = arr2.attrs;
+  const [a, , x0, , e, y0] = arr2.attrs['spatial:transform'], km = Math.round(a / 1000);
+  async function pointValue() {
+    const id = Symbol(); pointValue.id = id;
+    const r = await layer.queryData({ type: 'Point', coordinates: pt }, undefined, { includeSpatialCoordinates: false }).catch(() => null);
+    if (pointValue.id !== id) return;
+    const v = r?.Tday?.[0];
+    $('pv').textContent = Number.isFinite(v) ? `${v.toFixed(1)} °C` : 'no data';
+  }
+  map.on('click', async ev => {
+    pt = [ev.lngLat.lng, ev.lngLat.lat];
+    const [x, y] = proj4('EPSG:4326', 'EPSG:3067', pt);
+    const ix = Math.floor((x - x0) / a), iy = Math.floor((y - y0) / e), [ny, nx] = arr2.attrs['spatial:shape'];
+    $('ptitle').textContent = `${pt[1].toFixed(2)}° N, ${pt[0].toFixed(2)}° E`;
+    if (ix < 0 || iy < 0 || ix >= nx || iy >= ny) { series = null; $('point').innerHTML = '<p class="hint">Outside the grid. Click inside Finland.</p>'; return; }
+    $('point').innerHTML = `<div class="val" id="pv">…</div><p class="hint" id="sl">Reading ${days.length.toLocaleString('en')} days at ${km} km…</p><div class="fig" id="fig"></div>`;
+    pointValue();
+    const raw = (await zarr.get(arr2, [null, iy, ix])).data;
+    series = Array.from(raw, v => v === fv ? NaN : v * sf + ao);
+    const ok = series.filter(Number.isFinite);
+    $('sl').textContent = ok.length ? `${km} km cell · mean ${(ok.reduce((s, v) => s + v, 0) / ok.length).toFixed(1)} °C, range ${Math.min(...ok).toFixed(1)} to ${Math.max(...ok).toFixed(1)} °C` : `No data in this ${km} km cell.`;
+    drawSeries();
+  });
+
+  function drawSeries() {
+    const s = $('fig'); if (!s || !series) return;
+    const W = s.clientWidth, H = s.clientHeight, m = { l: 30, r: 6, t: 8, b: 20 };
+    const ok = series.filter(Number.isFinite); if (!ok.length) { s.innerHTML = ''; return; }
+    const lo = Math.floor(Math.min(...ok) / 10) * 10, hi = Math.ceil(Math.max(...ok) / 10) * 10;
+    const X = i => m.l + i / (series.length - 1) * (W - m.l - m.r), Y = v => m.t + (hi - v) / (hi - lo) * (H - m.t - m.b);
+    const cols = Math.max(1, Math.floor(W - m.l - m.r)), per = series.length / cols, top = [], bot = [];
+    for (let c = 0; c < cols; c++) {
+      let lo2 = Infinity, hi2 = -Infinity;
+      for (let i = Math.floor(c * per); i < Math.max(Math.floor((c + 1) * per), Math.floor(c * per) + 1); i++) { const v = series[i]; if (v < lo2) lo2 = v; if (v > hi2) hi2 = v; }
+      if (hi2 >= lo2) { const x = (m.l + c + .5).toFixed(1); top.push(`${x},${Y(hi2).toFixed(1)}`); bot.unshift(`${x},${Y(lo2).toFixed(1)}`); }
+    }
+    const d = top.length ? `M${top.join('L')}L${bot.join('L')}Z` : '';
+    const grid = []; for (let v = lo; v <= hi; v += 10) grid.push(`<line x1="${m.l}" x2="${W - m.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)"/><text x="${m.l - 6}" y="${Y(v) + 4}" text-anchor="end">${v}°</text>`);
+    const firsts = days.map((dd, i) => [dd, i]).filter(([dd]) => dd.getUTCMonth() === 0 && dd.getUTCDate() === 1);
+    const every = [1, 2, 5, 10, 20].find(k => firsts.length / k <= Math.max(2, (W - m.l) / 70)) || 20;
+    const years = firsts.filter(([dd]) => dd.getUTCFullYear() % every === 0).map(([dd, i]) => `<text x="${X(i) + 3}" y="${H - 4}">${dd.getUTCFullYear()}</text>`);
+    const zero = lo < 0 && hi > 0 ? `<line x1="${m.l}" x2="${W - m.r}" y1="${Y(0)}" y2="${Y(0)}" stroke="var(--mute)" stroke-dasharray="2 3"/>` : '';
+    const cv = series[t];
+    s.innerHTML = `<svg>${grid.join('')}${zero}<path d="${d}" fill="var(--ink)" fill-opacity=".75" stroke="var(--ink)" stroke-width=".6"/>${years.join('')}<line x1="${X(t)}" x2="${X(t)}" y1="${m.t}" y2="${H - m.b}" stroke="var(--hot)" stroke-width="1.5"/>${Number.isFinite(cv) ? `<circle cx="${X(t)}" cy="${Y(cv)}" r="4" fill="var(--hot)"/>` : ''}</svg>`;
+    s.firstChild.onclick = ev => setDay(Math.round((ev.offsetX - m.l) / (W - m.l - m.r) * (series.length - 1)));
+  }
+  const ro = new ResizeObserver(drawSeries); ro.observe(document.querySelector('.panel'));
+} catch (err) {
+  console.error(err);
+  $('date').innerHTML = '<span class="err">Could not open the store</span>';
+  $('point').innerHTML = `<p class="hint err"></p>`; $('point').firstChild.textContent = String(err);
+}
+</script>
+</body>
+</html>
