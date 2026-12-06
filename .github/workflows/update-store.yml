@@ -1,16 +1,20 @@
-name: Update FMI store and deploy Pages
+name: Update FMI stores and deploy Pages
 
 on:
   schedule:
-    - cron: "17 */3 * * *"   # FMI rewrites the current-year file around 22:30 UTC; most runs are no-ops
+    - cron: "17 */3 * * *"   # FMI rewrites the current-year files around 22:30 UTC; most runs are no-ops
   workflow_dispatch:
     inputs:
+      variables:
+        description: "Variables to update (space separated, empty = all)"
+        required: false
+        default: ""
       force_years:
         description: "Years to reprocess even if unchanged (space separated)"
         required: false
         default: ""
       max_years:
-        description: "Process at most N years this run (0 = all)"
+        description: "Process at most N years per variable this run (0 = all)"
         required: false
         default: "0"
 
@@ -23,14 +27,100 @@ concurrency:            # one writer at a time; never cancel a run mid-commit
   group: fmi-store
   cancel-in-progress: false
 
+env:
+  VARIABLES: Tday Tmin Tmax Tgmin RRday Snow Rh Psea Globrad ET0_FAO
+  SITE_BUDGET_MB: 1000  # GitHub Pages sites can be at most 1 GB
+
 jobs:
+  # One job per variable, in parallel. Each mirrors its published store, updates it and hands it on
+  # as an artifact; the site job puts the stores together, because a Pages deploy replaces the whole site.
   update:
+    strategy:
+      fail-fast: false
+      matrix:
+        var: [Tday, Tmin, Tmax, Tgmin, RRday, Snow, Rh, Psea, Globrad, ET0_FAO]
     runs-on: ubuntu-latest
     timeout-minutes: 340
+    steps:
+      - name: Selected?
+        id: sel
+        run: |
+          want=" ${{ inputs.variables }} "
+          if [ -z "${{ inputs.variables }}" ] || [[ "$want" == *" ${{ matrix.var }} "* ]]; then echo "run=true" >> "$GITHUB_OUTPUT"; fi
+          echo "store=fmi_$(echo '${{ matrix.var }}' | tr '[:upper:]' '[:lower:]').icechunk" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.sel.outputs.run
+
+      - uses: actions/setup-python@v5
+        if: steps.sel.outputs.run
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+        if: steps.sel.outputs.run
+
+      # Speeds up the mirror below (immutable files are skipped when already present).
+      # The published site stays the source of truth: mutable files are always re-fetched.
+      - uses: actions/cache/restore@v4
+        if: steps.sel.outputs.run
+        with:
+          path: site/${{ steps.sel.outputs.store }}
+          key: fmi-store-${{ matrix.var }}-${{ github.run_id }}
+          restore-keys: fmi-store-${{ matrix.var }}-
+
+      - name: Find the published site
+        id: pages
+        if: steps.sel.outputs.run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url=$(gh api "repos/${GITHUB_REPOSITORY}/pages" --jq .html_url 2>/dev/null || true)
+          echo "url=${url%/}" >> "$GITHUB_OUTPUT"
+
+      - name: Update store
+        id: update
+        if: steps.sel.outputs.run
+        run: |
+          store=site/${{ steps.sel.outputs.store }}
+          args=(--var ${{ matrix.var }} --repo "$store" --start-year 1961 --keep-days 3 --budget-mb 300)
+          [ -n "${{ steps.pages.outputs.url }}" ] && args+=(--mirror-from "${{ steps.pages.outputs.url }}/${{ steps.sel.outputs.store }}")
+          [ -n "${{ inputs.force_years }}" ] && args+=(--force-years ${{ inputs.force_years }})
+          [ -n "${{ inputs.max_years }}" ] && args+=(--max-years "${{ inputs.max_years }}")
+          python update_store.py "${args[@]}"
+          [ -f "$store.files.json" ] || { echo "no store to hand on"; exit 0; }
+          grep -q 'changed=true' "$GITHUB_OUTPUT" && touch "site/changed-${{ matrix.var }}.txt"
+          echo "upload=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.update.outputs.upload
+        with:
+          name: store-${{ matrix.var }}
+          path: site
+          retention-days: 1
+
+      - uses: actions/cache/save@v4
+        if: steps.update.outputs.changed == 'true'
+        with:
+          path: site/${{ steps.sel.outputs.store }}
+          key: fmi-store-${{ matrix.var }}-${{ github.run_id }}
+
+  site:
+    needs: update
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
     outputs:
-      changed: ${{ steps.update.outputs.changed }}
+      deploy: ${{ steps.assemble.outputs.deploy }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true        # no artifacts when every update job failed or was skipped
+        with:
+          pattern: store-*
+          path: site
+          merge-multiple: true
 
       - uses: actions/setup-python@v5
         with:
@@ -38,14 +128,6 @@ jobs:
           cache: pip
 
       - run: pip install -r requirements.txt
-
-      # Speeds up the mirror below (immutable files are skipped when already present).
-      # The published site stays the source of truth: mutable files are always re-fetched.
-      - uses: actions/cache/restore@v4
-        with:
-          path: site/fmi_tday.icechunk
-          key: fmi-store-${{ github.run_id }}
-          restore-keys: fmi-store-
 
       - name: Find the published site
         id: pages
@@ -55,33 +137,39 @@ jobs:
           url=$(gh api "repos/${GITHUB_REPOSITORY}/pages" --jq .html_url 2>/dev/null || true)
           echo "url=${url%/}" >> "$GITHUB_OUTPUT"
 
-      - name: Update store
-        id: update
-        run: |
-          args=(--repo site/fmi_tday.icechunk --var Tday --start-year 1961 --keep-days 3 --budget-mb 950)
-          [ -n "${{ steps.pages.outputs.url }}" ] && args+=(--mirror-from "${{ steps.pages.outputs.url }}/fmi_tday.icechunk")
-          [ -n "${{ inputs.force_years }}" ] && args+=(--force-years ${{ inputs.force_years }})
-          [ -n "${{ inputs.max_years }}" ] && args+=(--max-years "${{ inputs.max_years }}")
-          python update_store.py "${args[@]}"
-
+      # A variable that was not selected, or whose update failed, keeps its published store.
+      # Manual runs always deploy, so changes to the page go out without waiting for new data.
       - name: Assemble site
-        if: steps.update.outputs.changed == 'true'
-        run: cp web/index.html site/
+        id: assemble
+        run: |
+          shopt -s nullglob
+          changed=(site/changed-*.txt)
+          echo "changed: ${changed[*]:-none}"
+          if [ ${#changed[@]} -eq 0 ] && [ "${{ github.event_name }}" != workflow_dispatch ]; then echo "nothing changed"; exit 0; fi
+          rm -f "${changed[@]}"
+          url="${{ steps.pages.outputs.url }}"
+          for v in $VARIABLES; do
+            store=fmi_$(echo "$v" | tr '[:upper:]' '[:lower:]').icechunk
+            [ -f "site/$store.files.json" ] && continue
+            [ -n "$url" ] || { echo "$v: no store and nothing published"; continue; }
+            rc=0; python update_store.py --var "$v" --repo "site/$store" --mirror-from "$url/$store" --mirror-only || rc=$?
+            if [ $rc -eq 4 ]; then rm -rf "site/$store"; echo "$v: not published yet"; elif [ $rc -ne 0 ]; then exit $rc; fi
+          done
+          cp web/index.html site/
+          du -sm site/* | sort -n
+          total=$(du -sm site | cut -f1)
+          echo "site size ${total} MB (budget ${SITE_BUDGET_MB} MB)"
+          [ "$total" -le "$SITE_BUDGET_MB" ] || { echo "::error::site is ${total} MB, over ${SITE_BUDGET_MB} MB"; exit 3; }
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-pages-artifact@v3
-        if: steps.update.outputs.changed == 'true'
+        if: steps.assemble.outputs.deploy
         with:
           path: site
 
-      - uses: actions/cache/save@v4
-        if: steps.update.outputs.changed == 'true'
-        with:
-          path: site/fmi_tday.icechunk
-          key: fmi-store-${{ github.run_id }}
-
   deploy:
-    needs: update
-    if: needs.update.outputs.changed == 'true'
+    needs: site
+    if: always() && !cancelled() && needs.site.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
