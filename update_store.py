@@ -148,10 +148,15 @@ def virtual_year(var: str, src: dict, year: int, registry, trim: bool = False) -
     days = vds.time.values.astype("datetime64[D]")
     idx = (days - jan1).astype(int)
     full = int((np.datetime64(f"{year + 1}-01-01") - jan1).astype(int))
-    if np.any(np.diff(idx) <= 0) or idx[0] < 0 or idx[-1] >= full:
+    keep = (idx >= 0) & (idx < full)          # psea_2010.nc also carries 9 days stamped January 2012
+    if not keep.all():
+        log(f"  warning: {src['path']}: skipping {int((~keep).sum())} days outside {year}: "
+            f"{days[~keep][0]} .. {days[~keep][-1]}")
+    idx = idx[keep]
+    if not len(idx) or np.any(np.diff(idx) <= 0):
         raise RuntimeError(f"{src['path']}: time axis is not increasing days within {year}")
     n = int(idx[-1]) + 1 if trim else full
-    p, o, l = day_refs(ma)
+    p, o, l = (a[keep] for a in day_refs(ma))
     paths = np.full(n, "", dtype=np.dtypes.StringDType())     # "" = no reference, reads as fill
     offsets, lengths = np.zeros(n, np.uint64), np.zeros(n, np.uint64)
     paths[idx], offsets[idx], lengths[idx] = p, o, l
