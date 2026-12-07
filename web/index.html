@@ -168,7 +168,7 @@ function showPoint(cell) {                   // cell: [x_min, y_min, x_max, y_ma
 }
 const POINT_HINT = document.getElementById('point').innerHTML;
 $('clear').onclick = () => {
-  pt = null; series = null; loadSeries.id = null; pin.remove(); map.getSource('cell')?.setData(EMPTY);
+  pt = null; series = null; view = null; loadSeries.id = null; pin.remove(); map.getSource('cell')?.setData(EMPTY);
   $('clear').hidden = true; $('ptitle').textContent = 'Click the map for a time series'; $('point').innerHTML = POINT_HINT;
 };
 
@@ -246,8 +246,11 @@ async function setVar(id, wantDate) {
   if (pt) loadSeries(); else $('ptitle').textContent = 'Click the map for a time series';
 }
 
-function setDay(i, now) {
-  t = Math.max(0, Math.min(D.days.length - 1, i)); $('day').value = t; $('date').textContent = nice(D.days[t]); $('pick').value = iso(D.days[t]);
+function setDay(i, now, fromChart) {
+  t = Math.max(0, Math.min(D.days.length - 1, i));
+  // a day picked with the slider, arrows or date box scrolls a zoomed chart to it; panning and
+  // zooming the chart itself never move the view back to the selected day
+  if (view && !fromChart && (t < view[0] || t >= view[1])) { const w = view[1] - view[0]; view[0] = Math.max(0, Math.min(series.length - w, t + .5 - w / 2)); view[1] = view[0] + w; } $('day').value = t; $('date').textContent = nice(D.days[t]); $('pick').value = iso(D.days[t]);
   clearTimeout(timer);
   const apply = () => { layer.setSelector({ time: { selected: t, type: 'index' } }); if (pt) pointValue(); writeHash(); };
   if (now) apply(); else timer = setTimeout(apply, 120);
@@ -312,7 +315,9 @@ const zoomAt = (centre, factor) => { const [a, b] = view ?? [0, series.length]; 
 function wireChart() {
   $('zoom').onclick = e => {
     const n = +e.target.dataset?.n; if (!e.target.dataset?.n) return;
-    if (!n) setView(0, series.length); else setView(t + 1 - n / 2, t + 1 + n / 2);
+    // centre on the selected day if it is in sight, otherwise on what is being looked at
+    const [a, b] = view ?? [0, series.length], c = t >= a && t < b ? t + .5 : (a + b) / 2;
+    if (!n) setView(0, series.length); else setView(c - n / 2, c + n / 2);
   };
   const fig = $('fig'), pts = new Map();
   let start = null, lastClick = { at: 0, x: -99 };
@@ -344,7 +349,7 @@ function wireChart() {
       // a click picks the day; a second click within 350 ms shows everything (the chart is redrawn
       // between the two clicks, so the browser's own dblclick never fires)
       if (e.timeStamp - lastClick.at < 350 && Math.abs(e.offsetX - lastClick.x) < 8) { setView(0, series.length); lastClick.at = 0; }
-      else { setDay(Math.round(dayAt(e.offsetX))); lastClick = { at: e.timeStamp, x: e.offsetX }; }
+      else { setDay(Math.floor(dayAt(e.offsetX)), false, true); lastClick = { at: e.timeStamp, x: e.offsetX }; }
     }
     pts.delete(e.pointerId); fig.classList.remove('drag');
     start = pts.size ? { view: view ?? [0, series.length], xs: new Map(pts), moved: true } : null;
@@ -356,7 +361,6 @@ const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct
 function drawSeries() {
   const s = $('fig'); if (!s || !series) return;
   const days = D.days, n = series.length, W = s.clientWidth, H = s.clientHeight, m = M;
-  if (view && (t < view[0] || t >= view[1])) { const w = view[1] - view[0]; view = [Math.max(0, Math.min(n - w, t + 1 - w / 2)), 0]; view[1] = view[0] + w; }  // keep the selected day in sight
   const [a, b] = view ?? [0, n], i0 = Math.max(0, Math.floor(a)), i1 = Math.min(n, Math.ceil(b));
   for (const btn of $('zoom').querySelectorAll('button')) { const k = +btn.dataset.n; btn.hidden = k >= n; btn.setAttribute('aria-pressed', String(k ? k < n && Math.abs((b - a) - k) < 1 : !view)); }
   $('zhint').textContent = view ? `${nice(days[i0])} – ${nice(days[i1 - 1])}` : 'Scroll to zoom, drag to pan, double-click for all';
