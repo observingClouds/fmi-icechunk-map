@@ -143,32 +143,12 @@ const map = new maplibregl.Map({ container: 'map', style: 'https://tiles.openfre
 map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
 const mapReady = new Promise(r => map.on('load', r));
 
-// The clicked point: a pin, plus the outline of the overview cell its series is averaged over.
+// The clicked point: an orange pin like the chart's day marker.
 const pin = new maplibregl.Marker({ element: Object.assign(document.createElement('div'), { className: 'pin' }) });
-const EMPTY = { type: 'FeatureCollection', features: [] };
-mapReady.then(() => {
-  map.addSource('cell', { type: 'geojson', data: EMPTY });
-  map.addLayer({ id: 'cell-fill', type: 'fill', source: 'cell', paint: { 'fill-color': '#ffffff', 'fill-opacity': 0.15 } });
-  map.addLayer({ id: 'cell-casing', type: 'line', source: 'cell', paint: { 'line-color': '#ffffff', 'line-width': 4.5 } });   // stands out on any ramp
-  map.addLayer({ id: 'cell-line', type: 'line', source: 'cell', paint: { 'line-color': '#ff7a1a', 'line-width': 2 } });
-});
-function showPoint(cell) {                   // cell: [x_min, y_min, x_max, y_max] in EPSG:3067, or null
-  pin.setLngLat(pt).addTo(map);
-  const ring = [];
-  if (cell) {                                // edges densified so the outline follows the projection
-    const [xa, ya, xb, yb] = cell, k = 8;
-    for (let i = 0; i < k; i++) ring.push([xa + (xb - xa) * i / k, ya]);
-    for (let i = 0; i < k; i++) ring.push([xb, ya + (yb - ya) * i / k]);
-    for (let i = 0; i < k; i++) ring.push([xb - (xb - xa) * i / k, yb]);
-    for (let i = 0; i <= k; i++) ring.push([xa, yb - (yb - ya) * i / k]);
-  }
-  const data = cell ? { type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring.map(c => proj4('EPSG:3067', 'EPSG:4326', c))] } } : EMPTY;
-  mapReady.then(() => map.getSource('cell').setData(data));
-  $('clear').hidden = false;
-}
+function showPoint() { pin.setLngLat(pt).addTo(map); $('clear').hidden = false; }
 const POINT_HINT = document.getElementById('point').innerHTML;
 $('clear').onclick = () => {
-  pt = null; series = null; view = null; loadSeries.id = null; pin.remove(); map.getSource('cell')?.setData(EMPTY);
+  pt = null; series = null; view = null; loadSeries.id = null; pin.remove();
   $('clear').hidden = true; $('ptitle').textContent = 'Click the map for a time series'; $('point').innerHTML = POINT_HINT;
 };
 
@@ -281,7 +261,7 @@ async function loadSeries() {
   const ix = Math.floor((x - x0) / a), iy = Math.floor((y - y0) / e);
   $('ptitle').textContent = `${pt[1].toFixed(2)}° N, ${pt[0].toFixed(2)}° E`;
   const inside = ix >= 0 && iy >= 0 && ix < nx && iy < ny;
-  showPoint(inside ? [x0 + ix * a, y0 + (iy + 1) * e, x0 + (ix + 1) * a, y0 + iy * e] : null);
+  showPoint();
   if (!inside) { series = null; $('point').innerHTML = '<p class="hint">Outside the grid. Click inside Finland.</p>'; return; }
   const id = Symbol(); loadSeries.id = id; series = null;
   $('point').innerHTML = `<div class="val" id="pv">…</div><p class="hint" id="sl">Reading ${D.days.length.toLocaleString('en')} days at ${km} km…</p><div class="fig wait" id="fig"></div><div class="zoom" id="zoom" hidden>${ZOOMS.map(([l, n]) => `<button data-n="${n}" aria-pressed="false">${l}</button>`).join('')}<span id="zhint">Scroll to zoom, drag to pan, double-click for all</span></div>`;
