@@ -281,6 +281,9 @@ def update_overviews(session, var: str, i0: int, have: np.ndarray, factors: list
                     raise
                 log(f"  retry read {a}-{b}: {e}"); time.sleep(5 * (k + 1))
 
+    # Collect the year in memory (a few MB) and write each level once: writing 32-day blocks from
+    # 1 January touched two 32-day shards per block and left a stale copy of nearly every shard.
+    out = {name: np.empty((n,) + root[f"{name}/{var}"].shape[1:], dtype="i2") for name in names}
     starts = list(range(i0, i0 + n, BLOCK_DAYS))
     with ThreadPoolExecutor(2) as pool:                              # prefetch the next block
         fut = pool.submit(read, starts[0], min(starts[0] + BLOCK_DAYS, i0 + n))
@@ -293,7 +296,9 @@ def update_overviews(session, var: str, i0: int, have: np.ndarray, factors: list
             level, prev = block, 1
             for name, f in zip(names, factors):
                 level, prev = coarsen(level, f // prev), f            # each level derived from the previous
-                root[f"{name}/{var}"][a:b] = pack(level, scale, offset)
+                out[name][a - i0:b - i0] = pack(level, scale, offset)
+    for name in names:
+        root[f"{name}/{var}"][i0:i0 + n] = out[name]
 
 
 def update_ts(session, var: str, a: int, b: int) -> None:
@@ -411,12 +416,14 @@ def mirror(url: str, repo_path: Path) -> bool:
     return True
 
 
-def maintain(repo: ic.Repository, keep_days: float) -> None:
+def maintain(repo: ic.Repository, keep_days: float) -> bool:
+    """Expire old snapshots and delete what only they used. Returns True if anything was deleted."""
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=keep_days)
     expired = repo.expire_snapshots(older_than=cutoff)
     gc = repo.garbage_collect(delete_object_older_than=cutoff)
     log(f"expired {len(expired)} snapshots; gc removed {gc.chunks_deleted} chunks, "
         f"{gc.manifests_deleted} manifests, {gc.snapshots_deleted} snapshots, {gc.bytes_deleted / 1e6:.0f} MB")
+    return bool(expired or gc.chunks_deleted or gc.manifests_deleted or gc.snapshots_deleted)
 
 
 # --------------------------------------------------------------------------- main
@@ -494,15 +501,13 @@ def main() -> int:
         f"{len(recorded)} recorded, {len(todo)} to process: {todo}"
         + (f"; time-series copy pending for days {ts_pending}" if ts_pending else ""))
     gh_out = os.environ.get("GITHUB_OUTPUT")
-    # a store that exists here but not on the site (e.g. built by a run that never deployed) must be deployed
-    changed = bool(todo or ts_pending or (exists and published is False))
-    if gh_out:
-        Path(gh_out).open("a").write(f"changed={'true' if changed else 'false'}\n")
+
+    def report(changed: bool) -> None:
+        if gh_out:
+            Path(gh_out).open("a").write(f"changed={'true' if changed else 'false'}\n")
+
     if args.dry_run:
-        return 0
-    if not (todo or ts_pending):
-        if exists:
-            write_files_index(args.repo)                              # hand on the store even when nothing changed
+        report(False)
         return 0
 
     registry = ObjectStoreRegistry({PREFIX.rstrip("/"): S3Store(BUCKET, region=REGION, skip_signature=True)})
@@ -534,7 +539,11 @@ def main() -> int:
         session.commit(f"{var}: time-series copy for days {ts_pending[0]}-{ts_pending[1]}")
         log(f"time-series copy for days {ts_pending}, {time.time() - t0:.0f}s")
 
-    maintain(repo, args.keep_days)
+    # Every run, not only runs with new data: stores that never change (ET0_FAO, Tgmin) still need their
+    # build leftovers collected. The index is written even when nothing changed, to hand the store on.
+    cleaned = maintain(repo, args.keep_days)
+    # a store that exists here but not on the site (e.g. built by a run that never deployed) must be deployed
+    report(bool(todo or ts_pending or cleaned or (exists and published is False)))
     total = write_files_index(args.repo)
     log(f"store size {total / 1e6:.0f} MB (budget {args.budget_mb:.0f} MB)")
     return 3 if total / 1e6 > args.budget_mb else 0

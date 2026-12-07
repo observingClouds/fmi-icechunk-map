@@ -17,6 +17,10 @@ on:
         description: "Process at most N years per variable this run (0 = all)"
         required: false
         default: "0"
+      keep_days:
+        description: "Keep snapshots for this many days; older ones and their data are deleted (0 = clean up everything old now)"
+        required: false
+        default: "1"
 
 permissions:
   contents: read
@@ -84,7 +88,7 @@ jobs:
         if: steps.sel.outputs.run
         run: |
           store=site/${{ steps.sel.outputs.store }}
-          args=(--var ${{ matrix.var }} --repo "$store" --start-year 1961 --keep-days 3 --budget-mb 300)
+          args=(--var ${{ matrix.var }} --repo "$store" --start-year 1961 --keep-days "${{ inputs.keep_days || '1' }}" --budget-mb 300)
           [ -n "${{ steps.pages.outputs.url }}" ] && args+=(--mirror-from "${{ steps.pages.outputs.url }}/${{ steps.sel.outputs.store }}")
           [ -n "${{ inputs.force_years }}" ] && args+=(--force-years ${{ inputs.force_years }})
           [ -n "${{ inputs.max_years }}" ] && args+=(--max-years "${{ inputs.max_years }}")
