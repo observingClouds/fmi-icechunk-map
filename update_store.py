@@ -362,11 +362,30 @@ def mirror(url: str, repo_path: Path) -> bool:
     import requests
     url = url.rstrip("/")
     s = requests.Session()
-    r = s.get(url + ".files.json", timeout=60)
+
+    def fetch(u, tries=8):
+        """GET with retries; GitHub Pages answers 429 when a big store is mirrored too fast."""
+        for k in range(tries):
+            try:
+                resp = s.get(u, timeout=120)
+                if resp.status_code == 404:
+                    return resp
+                resp.raise_for_status()
+                return resp
+            except Exception as e:
+                if k == tries - 1:
+                    raise
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                wait = min(60, 2 ** k)
+                if status == 429:
+                    ra = e.response.headers.get("Retry-After", "")
+                    wait = max(wait, int(ra) if ra.isdigit() else 10)
+                time.sleep(wait)
+
+    r = fetch(url + ".files.json")
     if r.status_code == 404:
-        log(f"no published store at {url} (404), starting fresh")
+        log(f"no published store at {url} (404)")
         return False
-    r.raise_for_status()
     files = r.json()
 
     def get(item):
@@ -374,26 +393,20 @@ def mirror(url: str, repo_path: Path) -> bool:
         dst = repo_path / rel
         if rel.startswith(IMMUTABLE) and dst.exists() and dst.stat().st_size == size:
             return 0                                                # content-addressed: already have it
-        for k in range(5):
-            try:
-                resp = s.get(f"{url}/{rel}", timeout=120)
-                resp.raise_for_status()
-                if len(resp.content) != size:
-                    raise IOError(f"size mismatch for {rel}")
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(resp.content)
-                return size
-            except Exception:
-                if k == 4:
-                    raise
-                time.sleep(2 ** k)
+        resp = fetch(f"{url}/{rel}")
+        if resp.status_code == 404 or len(resp.content) != size:
+            raise IOError(f"{rel}: listed with {size} bytes, got {resp.status_code} / {len(resp.content)} bytes")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(resp.content)
+        return size
 
-    with ThreadPoolExecutor(16) as pool:
+    with ThreadPoolExecutor(6) as pool:
         got = sum(pool.map(get, files))
     listed = {rel for rel, _ in files}
     for p in repo_path.rglob("*"):                                  # drop anything not published
         if p.is_file() and p.relative_to(repo_path).as_posix() not in listed:
             p.unlink()
+    files_index(repo_path).write_text(json.dumps(files, separators=(",", ":")))   # the store travels with its listing
     log(f"mirrored {len(files)} files ({got / 1e6:.0f} MB downloaded) from {url}")
     return True
 
@@ -428,13 +441,17 @@ def main() -> int:
     args.repo = args.repo or Path(f"site/fmi_{var.lower()}.icechunk")
 
     args.repo.parent.mkdir(parents=True, exist_ok=True)
+    published = None
     if args.mirror_from:
         args.repo.mkdir(exist_ok=True)
-        if not mirror(args.mirror_from, args.repo) and args.mirror_only:
+        published = mirror(args.mirror_from, args.repo)
+        if not published and args.mirror_only:
             return 4                                                  # nothing published yet
     if args.mirror_only:
         return 0
     exists = args.repo.exists() and any(args.repo.iterdir())
+    if exists and published is False:
+        log("using the local store (from the Actions cache) in place of the missing published one")
     repo = open_repo(args.repo, create=not exists)
 
     available = list_sources(var)
@@ -477,10 +494,15 @@ def main() -> int:
         f"{len(recorded)} recorded, {len(todo)} to process: {todo}"
         + (f"; time-series copy pending for days {ts_pending}" if ts_pending else ""))
     gh_out = os.environ.get("GITHUB_OUTPUT")
-    changed = bool(todo or ts_pending)
+    # a store that exists here but not on the site (e.g. built by a run that never deployed) must be deployed
+    changed = bool(todo or ts_pending or (exists and published is False))
     if gh_out:
         Path(gh_out).open("a").write(f"changed={'true' if changed else 'false'}\n")
-    if args.dry_run or not changed:
+    if args.dry_run:
+        return 0
+    if not (todo or ts_pending):
+        if exists:
+            write_files_index(args.repo)                              # hand on the store even when nothing changed
         return 0
 
     registry = ObjectStoreRegistry({PREFIX.rstrip("/"): S3Store(BUCKET, region=REGION, skip_signature=True)})
