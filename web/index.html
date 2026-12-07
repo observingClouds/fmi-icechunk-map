@@ -36,6 +36,10 @@ input[type=range]{flex:1;accent-color:var(--sky);height:40px}
 .clim input{width:72px;font:16px Inter;padding:4px 6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
 h2{font:600 17px/1.2 Outfit,sans-serif;margin:18px 0 6px}
 .val{font:600 26px/1.1 Outfit,sans-serif;font-variant-numeric:tabular-nums}
+.prow{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:18px 0 6px}.prow h2{margin:0}
+.prow button{height:30px;padding:0 10px;font-size:13px;flex:none}
+/* the clicked point: an orange pin like the chart's day marker */
+.pin{width:16px;height:16px;border-radius:50%;background:var(--hot);border:2.5px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.35),0 1px 4px rgba(0,0,0,.4)}
 .fig{position:relative;height:150px;margin-top:6px;touch-action:pan-y}.fig>svg{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}.fig.drag>svg{cursor:grabbing}
 .zoom{display:flex;gap:6px;align-items:center;margin-top:6px;font-size:13px;color:var(--mute)}
 .zoom button{flex:none;white-space:nowrap;min-width:0;height:30px;padding:0 9px;font-size:13px;border-radius:6px}
@@ -73,7 +77,7 @@ svg text{font:12px Inter;fill:var(--mute);paint-order:stroke;stroke:var(--panel)
   <div class="legend" id="legend"></div>
   <div class="ticks" id="ticks"></div>
   <div class="clim">Colour range <input id="cmin" type="number" aria-label="Colour range minimum"> to <input id="cmax" type="number" aria-label="Colour range maximum"> <span id="cunit"></span></div>
-  <h2 id="ptitle">Click the map for a time series</h2>
+  <div class="prow"><h2 id="ptitle">Click the map for a time series</h2><button id="clear" hidden>Clear point</button></div>
   <div id="point"><p class="hint">The value comes from the level being drawn. The full-record series comes from a coarse copy chunked along time, in a handful of requests.</p></div>
   <div class="stats">
     <span>FMI S3, virtual level 0 (1 km)</span><b id="s3">0 req · 0 MB</b>
@@ -138,6 +142,35 @@ const nice = d => d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short'
 const map = new maplibregl.Map({ container: 'map', style: 'https://tiles.openfreemap.org/styles/positron', bounds: [[19, 59.6], [31.6, 70.1]], fitBoundsOptions: { padding: innerWidth > 600 ? { top: 30, bottom: 30, left: 420, right: 60 } : 12 }, attributionControl: { compact: true } });
 map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
 const mapReady = new Promise(r => map.on('load', r));
+
+// The clicked point: a pin, plus the outline of the overview cell its series is averaged over.
+const pin = new maplibregl.Marker({ element: Object.assign(document.createElement('div'), { className: 'pin' }) });
+const EMPTY = { type: 'FeatureCollection', features: [] };
+mapReady.then(() => {
+  map.addSource('cell', { type: 'geojson', data: EMPTY });
+  map.addLayer({ id: 'cell-fill', type: 'fill', source: 'cell', paint: { 'fill-color': '#ffffff', 'fill-opacity': 0.15 } });
+  map.addLayer({ id: 'cell-casing', type: 'line', source: 'cell', paint: { 'line-color': '#ffffff', 'line-width': 4.5 } });   // stands out on any ramp
+  map.addLayer({ id: 'cell-line', type: 'line', source: 'cell', paint: { 'line-color': '#ff7a1a', 'line-width': 2 } });
+});
+function showPoint(cell) {                   // cell: [x_min, y_min, x_max, y_max] in EPSG:3067, or null
+  pin.setLngLat(pt).addTo(map);
+  const ring = [];
+  if (cell) {                                // edges densified so the outline follows the projection
+    const [xa, ya, xb, yb] = cell, k = 8;
+    for (let i = 0; i < k; i++) ring.push([xa + (xb - xa) * i / k, ya]);
+    for (let i = 0; i < k; i++) ring.push([xb, ya + (yb - ya) * i / k]);
+    for (let i = 0; i < k; i++) ring.push([xb - (xb - xa) * i / k, yb]);
+    for (let i = 0; i <= k; i++) ring.push([xa, yb - (yb - ya) * i / k]);
+  }
+  const data = cell ? { type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring.map(c => proj4('EPSG:3067', 'EPSG:4326', c))] } } : EMPTY;
+  mapReady.then(() => map.getSource('cell').setData(data));
+  $('clear').hidden = false;
+}
+const POINT_HINT = document.getElementById('point').innerHTML;
+$('clear').onclick = () => {
+  pt = null; series = null; loadSeries.id = null; pin.remove(); map.getSource('cell')?.setData(EMPTY);
+  $('clear').hidden = true; $('ptitle').textContent = 'Click the map for a time series'; $('point').innerHTML = POINT_HINT;
+};
 
 const opened = {};                          // var -> promise of { store, days, ts, lastDay }
 const openVar = id => opened[id] ??= (async () => {
@@ -244,7 +277,9 @@ async function loadSeries() {
   const [x, y] = proj4('EPSG:4326', 'EPSG:3067', pt);
   const ix = Math.floor((x - x0) / a), iy = Math.floor((y - y0) / e);
   $('ptitle').textContent = `${pt[1].toFixed(2)}° N, ${pt[0].toFixed(2)}° E`;
-  if (ix < 0 || iy < 0 || ix >= nx || iy >= ny) { series = null; $('point').innerHTML = '<p class="hint">Outside the grid. Click inside Finland.</p>'; return; }
+  const inside = ix >= 0 && iy >= 0 && ix < nx && iy < ny;
+  showPoint(inside ? [x0 + ix * a, y0 + (iy + 1) * e, x0 + (ix + 1) * a, y0 + iy * e] : null);
+  if (!inside) { series = null; $('point').innerHTML = '<p class="hint">Outside the grid. Click inside Finland.</p>'; return; }
   const id = Symbol(); loadSeries.id = id; series = null;
   $('point').innerHTML = `<div class="val" id="pv">…</div><p class="hint" id="sl">Reading ${D.days.length.toLocaleString('en')} days at ${km} km…</p><div class="fig wait" id="fig"></div><div class="zoom" id="zoom" hidden>${ZOOMS.map(([l, n]) => `<button data-n="${n}" aria-pressed="false">${l}</button>`).join('')}<span id="zhint">Scroll to zoom, drag to pan, double-click for all</span></div>`;
   pointValue();
