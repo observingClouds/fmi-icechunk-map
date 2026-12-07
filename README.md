@@ -73,7 +73,7 @@ recomputes the year's overviews from the 1 km data, and commits. After the last 
 time-series copy up to date in one more commit. Its chunks span 4096 days, so rewriting them once per
 year left dozens of stale copies (the first Tday build was 300 MB until garbage collection). FMI rewrites
 the current-year file every night (about 22:30 UTC) and occasionally reprocesses the whole archive; both
-are handled the same way. Snapshots older than 3 days are expired and garbage-collected.
+are handled the same way. Every run expires snapshots older than 1 day (the `keep_days` input) and deletes the data only they used, including stores with no new data.
 
 References are written with the source file's Last-Modified time, and the page opens the store with
 `validateChecksums`. If FMI rewrites a file after the last update, its days show blank until the next run
@@ -110,7 +110,7 @@ cp web/index.html web/serve.py site/ && python site/serve.py 8000        # http:
 ## Limits to know
 
 - GitHub Pages sites can be at most 1 GB. All ten variables at the default 16 km level take about
-  700 MB, plus up to 3 days of old snapshots. Finer overviews (`--factors 8`) don't fit for all of them.
+  700 MB, plus up to a day of old snapshots. Finer overviews (`--factors 8`) don't fit for all of them.
 - GitHub disables scheduled workflows in public repositories after 60 days without repository
   activity. Deploys don't count, so re-enable it in the Actions tab if that happens, or commit now and then.
 - A new variable in the bucket needs an entry in `VARIABLES` (int16 packing) in `update_store.py`, in
